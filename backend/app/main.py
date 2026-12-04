@@ -254,15 +254,14 @@ def create_app(db_path: Path | None = None, api_key: str | None = None, provider
         nonlocal snapshot_cache
         history = snapshot_cache
         cached = history[0] if history else None
-        tag, value = db.snapshot_response(if_none_match, cached_tag=cached[0] if cached else None)
+        tag, body = db.snapshot_json_response(if_none_match, cached_tag=cached[0] if cached else None)
         headers = {"ETag": f"W/{tag}", "Cache-Control": "private, no-cache", "Vary": "Authorization, Accept-Encoding"}
         if db.etag_matches(if_none_match, tag):
             return Response(status_code=304, headers=headers)
-        if value is None:
+        if body is None:
             assert cached is not None and cached[0] == tag
             body = cached[1]
         else:
-            body = value.model_dump_json().encode()
             if len(body) <= 2 * 1024 * 1024:
                 with snapshot_cache_lock:
                     others = tuple(entry for entry in snapshot_cache if entry[0] != tag)
