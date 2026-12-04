@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 import asyncio
+import json
 import sqlite3
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -11,8 +12,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.ai import AiError, OllamaProvider, selection_context
+from app.database import Database
 from app.main import create_app
-from app.models import AiStatus, PantryItem, Recipe, RecipeDraft, RecipeRequest
+from app.models import AiStatus, PantryItem, Product, Recipe, RecipeDraft, RecipeRequest
 
 KEY = "test-key-" + "a" * 40
 HEADERS = {"Authorization": f"Bearer {KEY}"}
@@ -48,6 +50,29 @@ def test_requires_auth_on_all_routes(tmp_path):
 def test_configuration_rejects_empty_key(tmp_path):
     with pytest.raises(RuntimeError):
         create_app(tmp_path / "key.db", "")
+
+
+def test_file_backed_current_and_previous_api_keys_support_rotation(tmp_path, monkeypatch):
+    current_key = "current-key-" + "c" * 40
+    previous_key = "previous-key-" + "p" * 40
+    current_file = tmp_path / "current-key"
+    previous_file = tmp_path / "previous-key"
+    current_file.write_text(f" {current_key}\n", encoding="utf-8")
+    previous_file.write_text(f"{previous_key} \n", encoding="utf-8")
+    monkeypatch.setenv("CAMARA_API_KEY_FILE", str(current_file))
+    monkeypatch.setenv("CAMARA_PREVIOUS_API_KEY_FILE", str(previous_file))
+
+    with TestClient(create_app(tmp_path / "rotating.db", provider=FakeAi())) as c:
+        for key in (current_key, previous_key):
+            assert c.get("/v1/snapshot", headers={"Authorization": f"Bearer {key}"}).status_code == 200
+        assert c.get("/v1/snapshot", headers={"Authorization": "Bearer retired-key"}).status_code == 401
+
+
+def test_configuration_rejects_short_previous_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAMARA_API_KEY", "current-" + "c" * 40)
+    monkeypatch.setenv("CAMARA_PREVIOUS_API_KEY", "too-short")
+    with pytest.raises(RuntimeError, match="Cheia anterioară"):
+        create_app(tmp_path / "short-previous.db")
 
 
 def test_server_status_reports_database_and_latest_backup_without_ai(tmp_path):
@@ -133,6 +158,30 @@ def test_snapshot_short_circuits_unchanged_requests(client):
     assert client.get("/v1/snapshot").content == updated.content
 
 
+def test_snapshot_json_fragments_match_model_snapshot_and_refresh_changed_collections(tmp_path):
+    db = Database(tmp_path / "snapshot-cache.db")
+
+    def assert_matches_snapshot():
+        tag, body = db.snapshot_json_response()
+        expected = db.snapshot_response()[1]
+        assert json.loads(body) == json.loads(expected.model_dump_json())
+        return tag
+
+    first_tag = assert_matches_snapshot()
+    cached_products = db._snapshot_json_cache["products"]
+    pantry = PantryItem(id=uuid4(), name="Lapte", quantity=2, unit="l")
+    db.put("pantry", pantry)
+    second_tag = assert_matches_snapshot()
+    assert second_tag != first_tag
+    assert db._snapshot_json_cache["products"] == cached_products
+
+    product = Product(id=uuid4(), name="Lapte", package_quantity=1, unit="l")
+    db.put("products", product)
+    third_tag = assert_matches_snapshot()
+    assert third_tag != second_tag
+    assert db._snapshot_json_cache["products"][0] != cached_products[0]
+
+
 def test_request_limits_and_liveness(client):
     assert client.get("/livez", headers={"Authorization": ""}).json() == {"ok": True}
     path = f"/v1/actions/{uuid4()}"
@@ -142,6 +191,17 @@ def test_request_limits_and_liveness(client):
         assert client.get("/v1/snapshot", headers={"Authorization": "Bearer invalid"}).status_code == 401
     assert client.get("/v1/snapshot", headers={"Authorization": "Bearer invalid"}).status_code == 429
     assert client.get("/v1/snapshot").status_code == 200
+
+
+def test_ai_request_budget_rejects_extra_generation_before_persisting(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAMARA_AI_REQUESTS_PER_HOUR", "1")
+    monkeypatch.setenv("CAMARA_AI_REQUESTS_PER_DAY", "10")
+    with TestClient(create_app(tmp_path / "ai-budget.db", KEY, FakeAi()), headers=HEADERS) as c:
+        assert c.post("/v1/recipes/generate", json={}).status_code == 200
+        limited = c.post("/v1/recipes/generate", json={})
+        assert limited.status_code == 429
+        assert limited.headers["Retry-After"] == "60"
+        assert len(c.get("/v1/snapshot").json()["recipes"]) == 1
 
 
 def test_missing_recipe(client):

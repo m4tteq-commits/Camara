@@ -7,6 +7,8 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from pydantic import TypeAdapter
+
 from .models import (BatchResult, PantryBatch, PantryItem, Recipe, ShoppingItem, Snapshot,
                      MealPlan, Expense, FoodEvent, Budget, Mutation, MutationResult, Product, PersonalRecipe,
                      ReceiptRecord, PreparedBatch, Purchase, StockMinimum)
@@ -41,6 +43,8 @@ RECORD_MODELS = {"pantry": PantryItem, "shopping": ShoppingItem, "recipes": Reci
                  "expenses": Expense, "events": FoodEvent, "budgets": Budget, "products": Product,
                  "personal_recipes": PersonalRecipe, "receipts": ReceiptRecord, "prepared": PreparedBatch,
                  "purchases": Purchase, "stock_minimums": StockMinimum}
+RECORD_ADAPTERS = {table: TypeAdapter(list[model]) for table, model in RECORD_MODELS.items()}
+SNAPSHOT_CACHE_LIMIT = 2 * 1024 * 1024
 
 
 class Database:
@@ -51,6 +55,8 @@ class Database:
             raise ValueError("SQLite trebuie păstrat pe un disc local, nu pe un director de rețea.")
         self.path = path
         self.lock = threading.RLock()
+        self._snapshot_json_lock = threading.RLock()
+        self._snapshot_json_cache: dict[str, tuple[tuple[str, str], bytes]] = {}
         path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             if db.execute("PRAGMA user_version").fetchone()[0] > SCHEMA_VERSION:
@@ -150,6 +156,51 @@ class Database:
         revisions = {key[4:]: value for key, value in metadata.items() if key.startswith("rev:")}
         return etag, Snapshot(aliases=ALIASES, epoch=metadata["epoch"],
                               restored_at=metadata.get("restored_at"), collection_revisions=revisions, **values)
+
+    def snapshot_json_response(self, if_none_match: str | None = None, cached_tag: str | None = None):
+        with self.readonly_connection() as db:
+            db.execute("BEGIN")
+            metadata = dict(db.execute("SELECT key,value FROM metadata WHERE key IN ('epoch','restored_at','snapshot_revision') OR key LIKE 'rev:%'"))
+            etag = f'"snapshot-v1-{SCHEMA_VERSION}-{metadata["epoch"]}-{metadata["snapshot_revision"]}"'
+            if self.etag_matches(if_none_match, etag) or cached_tag == etag:
+                return etag, None
+            revisions = {key[4:]: value for key, value in metadata.items() if key.startswith("rev:")}
+            versions = {table: (metadata["epoch"], revisions.get(table, "0")) for table in RECORD_MODELS}
+            with self._snapshot_json_lock:
+                fragments = {
+                    table: cached[1]
+                    for table, version in versions.items()
+                    if (cached := self._snapshot_json_cache.get(table)) is not None and cached[0] == version
+                }
+            rows = {
+                table: db.execute(f"SELECT data FROM {table} ORDER BY rowid DESC" +
+                                  (" LIMIT 30" if table == "recipes" else "")).fetchall()
+                for table in RECORD_MODELS if table not in fragments
+            }
+
+        for table, items in rows.items():
+            payload = b"[" + b",".join(raw.encode("utf-8") for (raw,) in items) + b"]"
+            records = RECORD_ADAPTERS[table].validate_json(payload, extra="ignore")
+            fragments[table] = RECORD_ADAPTERS[table].dump_json(records)
+
+        with self._snapshot_json_lock:
+            cache = dict(self._snapshot_json_cache)
+            cache.update({table: (versions[table], fragment) for table, fragment in fragments.items()})
+            if sum(len(fragment) for _, fragment in cache.values()) <= SNAPSHOT_CACHE_LIMIT:
+                self._snapshot_json_cache = cache
+            else:
+                self._snapshot_json_cache.clear()
+
+        template = Snapshot(aliases=ALIASES, epoch=metadata["epoch"], restored_at=metadata.get("restored_at"),
+                            collection_revisions=revisions, **{table: [] for table in RECORD_MODELS})
+        static = template.model_dump(mode="json")
+        fields = []
+        for name in Snapshot.model_fields:
+            encoded = fragments[name] if name in fragments else json.dumps(
+                static[name], separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            fields.append(json.dumps(name).encode("utf-8") + b":" + encoded)
+        return etag, b"{" + b",".join(fields) + b"}"
 
     def snapshot(self) -> Snapshot:
         return self.snapshot_response()[1]
